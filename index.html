@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>German Vocab Trainer</title>
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; max-width: 900px; margin: 30px auto; padding: 0 16px; }
+    .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+    .card { border:1px solid #ddd; border-radius:12px; padding:16px; margin-top:14px; }
+    .big { font-size: 28px; font-weight: 700; }
+    .muted { color:#666; }
+    button, select, input { font-size: 16px; padding:10px 12px; border-radius:10px; border:1px solid #ccc; }
+    button { cursor:pointer; }
+    button.primary { border-color:#333; }
+    .pill { padding:4px 10px; border-radius:999px; border:1px solid #ccc; font-size: 12px; }
+    .choices { display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:10px; margin-top:10px; }
+    .good { color: #0a7b2e; font-weight: 600; }
+    .bad  { color: #b00020; font-weight: 600; }
+    .hr { height:1px; background:#eee; margin: 14px 0; }
+    code { background:#f5f5f5; padding:2px 6px; border-radius:6px; }
+  </style>
+</head>
+<body>
+  <h1>German Vocab Trainer</h1>
+  <p class="muted">Loads your Google Sheet as CSV. Tracks progress in your browser.</p>
+
+  <div class="card">
+    <div class="row">
+      <label>Direction:
+        <select id="direction">
+          <option value="de2en">German → English</option>
+          <option value="en2de">English → German</option>
+        </select>
+      </label>
+
+      <label>Mode:
+        <select id="mode">
+          <option value="typing">Typing</option>
+          <option value="mcq">Multiple Choice</option>
+        </select>
+      </label>
+
+      <label>Session size:
+        <select id="sessionSize">
+          <option>10</option>
+          <option selected>20</option>
+          <option>30</option>
+          <option>50</option>
+          <option>100</option>
+        </select>
+      </label>
+
+      <button class="primary" id="startBtn">Start / Restart</button>
+      <button id="resetProgressBtn">Reset progress</button>
+    </div>
+
+    <div class="hr"></div>
+
+    <div class="row">
+      <span class="pill">Loaded: <span id="loadedCount">0</span></span>
+      <span class="pill">In session: <span id="sessionCount">0</span></span>
+      <span class="pill">Done: <span id="doneCount">0</span></span>
+      <span class="pill">Correct: <span id="correctCount">0</span></span>
+      <span class="pill">Wrong: <span id="wrongCount">0</span></span>
+    </div>
+  </div>
+
+  <div class="card" id="quizCard" style="display:none;">
+    <div class="row" style="justify-content:space-between;">
+      <div>
+        <div class="muted" id="promptLabel">Translate:</div>
+        <div class="big" id="promptText">...</div>
+        <div class="muted" id="notesText"></div>
+      </div>
+      <div class="muted" id="dueInfo"></div>
+    </div>
+
+    <div id="typingArea" style="margin-top:14px; display:none;">
+      <div class="row">
+        <input id="answerInput" type="text" placeholder="Type your answer..." style="flex:1; min-width:260px;">
+        <button class="primary" id="checkBtn">Check</button>
+        <button id="showBtn">Show</button>
+        <button id="skipBtn">Skip</button>
+      </div>
+      <div style="margin-top:10px;" id="feedback"></div>
+    </div>
+
+    <div id="mcqArea" style="margin-top:14px; display:none;">
+      <div class="choices" id="choices"></div>
+      <div style="margin-top:10px;" id="mcqFeedback"></div>
+      <div class="row" style="margin-top:10px;">
+        <button id="nextBtn">Next</button>
+        <button id="skipBtn2">Skip</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" id="endCard" style="display:none;">
+    <h2>Session complete 🎉</h2>
+    <p id="endSummary"></p>
+    <div class="row">
+      <button class="primary" id="againBtn">New session</button>
+    </div>
+  </div>
+
+<script>
+const INTERVAL_DAYS = [0, 1, 3, 7, 14];
+const STORAGE_KEY = "gvocab_progress_v1";
+
+let vocab = [];
+let progress = {};
+let session = [];
+let current = null;
+let stats = { done:0, correct:0, wrong:0 };
+
+const el = (id) => document.getElementById(id);
+
+const SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vSLfWdG_bOe89p1McPNg9FZTzi9Ew6OMSG_a739-4ch3otnLSDs2BJBJwekGxF1YWvbnGug_yvMcKny/pub?output=csv";
+function todayISO() {
+  const d = new Date();
+  d.setHours(0,0,0,0);
+  return d.toISOString();
+}
+function addDaysISO(baseISO, days) {
+  const d = new Date(baseISO);
+  d.setDate(d.getDate() + days);
+  return d.toISOString();
+}
+function normalize(s) {
+  return (s ?? "").toString().trim().toLowerCase().replace(/\s+/g, " ");
+}
+function loadProgress() {
+  try { progress = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); }
+  catch { progress = {}; }
+}
+function saveProgress() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(progress));
+}
+function keyFor(item) { return `${item.de}|||${item.en}`; }
+function ensureItemProgress(item) {
+  const k = keyFor(item);
+  if (!progress[k]) progress[k] = { box: 1, nextDue: todayISO(), seen: 0, correct: 0, wrong: 0 };
+  return progress[k];
+}
+
+async function loadCSV() {
+  const res = await fetch(SHEET_CSV_URL, { cache: "no-store" });
+  if (!res.ok) throw new Error("Could not load the Google Sheet CSV link. Check publishing + link.");
+  const text = await res.text();
+  vocab = parseCSV(text)
+    .map(v => ({ de: v.de || "", en: v.en || "", notes: v.notes || "" }))
+    .filter(v => v.de.trim() && v.en.trim());
+
+  loadProgress();
+  vocab.forEach(ensureItemProgress);
+
+  el("loadedCount").textContent = vocab.length;
+}
+
+function parseCSV(text) {
+  const rows = [];
+  let cur = [], field = "", inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], next = text[i+1];
+    if (c === '"') {
+      if (inQuotes && next === '"') { field += '"'; i++; }
+      else inQuotes = !inQuotes;
+    } else if (c === "," && !inQuotes) {
+      cur.push(field); field = "";
+    } else if ((c === "\n" || c === "\r") && !inQuotes) {
+      if (c === "\r" && next === "\n") i++;
+      cur.push(field); field = "";
+      if (cur.some(x => x.trim().length)) rows.push(cur);
+      cur = [];
+    } else field += c;
+  }
+  if (field.length || cur.length) { cur.push(field); rows.push(cur); }
+  const header = (rows.shift() || []).map(h => normalize(h));
+  return rows.map(r => {
+    const obj = {};
+    for (let i = 0; i < header.length; i++) obj[header[i]] = r[i] ?? "";
+    return obj;
+  });
+}
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0;
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+}
+function updateStatsUI() {
+  el("doneCount").textContent = stats.done;
+  el("correctCount").textContent = stats.correct;
+  el("wrongCount").textContent = stats.wrong;
+}
+function buildSession() {
+  const size = parseInt(el("sessionSize").value, 10);
+  const now = new Date(todayISO()).getTime();
+
+  const due = vocab.filter(item => new Date(ensureItemProgress(item).nextDue).getTime() <= now);
+  const notDue = vocab.filter(item => new Date(ensureItemProgress(item).nextDue).getTime() > now);
+
+  shuffle(due); shuffle(notDue);
+  session = due.slice(0, size);
+  if (session.length < size) session = session.concat(notDue.slice(0, size - session.length));
+  if (!session.length) session = [...vocab];
+
+  stats = { done:0, correct:0, wrong:0 };
+  el("sessionCount").textContent = session.length;
+  updateStatsUI();
+
+  el("endCard").style.display = "none";
+  el("quizCard").style.display = "block";
+
+  nextCard();
+}
+function endSession() {
+  el("quizCard").style.display = "none";
+  el("endCard").style.display = "block";
+  el("endSummary").textContent = `Done: ${stats.done} • Correct: ${stats.correct} • Wrong: ${stats.wrong}. Progress saved in this browser.`;
+}
+function markCorrect(item) {
+  const p = ensureItemProgress(item);
+  p.correct += 1;
+  p.box = Math.min(5, p.box + 1);
+  p.nextDue = addDaysISO(todayISO(), INTERVAL_DAYS[p.box - 1]);
+  saveProgress();
+  stats.done++; stats.correct++;
+  updateStatsUI();
+}
+function markWrong(item) {
+  const p = ensureItemProgress(item);
+  p.wrong += 1;
+  p.box = 1;
+  p.nextDue = todayISO();
+  saveProgress();
+  stats.done++; stats.wrong++;
+  updateStatsUI();
+}
+function similarEnough(given, expected) {
+  const expParts = expected.split("/").map(s => normalize(s));
+  const g = normalize(given);
+  return expParts.some(p => p.length && (g === p || g.includes(p) || p.includes(g)));
+}
+function renderMCQ(answer, direction) {
+  const choicesEl = el("choices");
+  choicesEl.innerHTML = "";
+  const pool = vocab.filter(v => v !== current);
+  shuffle(pool);
+  const distractors = [];
+  for (const v of pool) {
+    const cand = direction === "de2en" ? v.en : v.de;
+    if (normalize(cand) !== normalize(answer) && cand.trim()) distractors.push(cand);
+    if (distractors.length >= 3) break;
+  }
+  const options = [answer, ...distractors].slice(0, 4);
+  shuffle(options);
+
+  options.forEach(opt => {
+    const btn = document.createElement("button");
+    btn.textContent = opt;
+    btn.addEventListener("click", () => {
+      const ok = normalize(opt) === normalize(answer);
+      if (ok) { el("mcqFeedback").innerHTML = `<span class="good">Correct ✅</span>`; markCorrect(current); }
+      else { el("mcqFeedback").innerHTML = `<span class="bad">Wrong ❌</span> Correct: <b>${answer}</b>`; markWrong(current); session.push(current); }
+      [...choicesEl.querySelectorAll("button")].forEach(b => b.disabled = true);
+    });
+    choicesEl.appendChild(btn);
+  });
+}
+function nextCard() {
+  if (!session.length) return endSession();
+  current = session.shift();
+  const direction = el("direction").value;
+  const mode = el("mode").value;
+  const p = ensureItemProgress(current);
+  p.seen += 1; saveProgress();
+
+  const prompt = direction === "de2en" ? current.de : current.en;
+  const answer = direction === "de2en" ? current.en : current.de;
+
+  el("promptText").textContent = prompt;
+  el("notesText").textContent = current.notes ? `Notes: ${current.notes}` : "";
+  el("dueInfo").textContent = `Box ${p.box} • Due ${new Date(p.nextDue).toLocaleDateString()}`;
+
+  el("answerInput").value = "";
+  el("feedback").textContent = "";
+  el("mcqFeedback").textContent = "";
+
+  el("typingArea").style.display = (mode === "typing") ? "block" : "none";
+  el("mcqArea").style.display = (mode === "mcq") ? "block" : "none";
+
+  if (mode === "typing") {
+    el("answerInput").dataset.expected = answer;
+    el("answerInput").focus();
+  } else {
+    renderMCQ(answer, direction);
+  }
+}
+
+el("checkBtn").addEventListener("click", () => {
+  const expected = el("answerInput").dataset.expected || "";
+  const given = el("answerInput").value;
+  if (similarEnough(given, expected)) {
+    el("feedback").innerHTML = `<span class="good">Correct ✅</span>`;
+    markCorrect(current); nextCard();
+  } else {
+    el("feedback").innerHTML = `<span class="bad">Wrong ❌</span> Expected: <b>${expected}</b>`;
+    markWrong(current); session.push(current); nextCard();
+  }
+});
+el("showBtn").addEventListener("click", () => {
+  el("feedback").innerHTML = `Answer: <b>${el("answerInput").dataset.expected || ""}</b>`;
+});
+el("skipBtn").addEventListener("click", () => { session.push(current); nextCard(); });
+el("answerInput").addEventListener("keydown", (e) => { if (e.key === "Enter") el("checkBtn").click(); });
+
+el("nextBtn").addEventListener("click", nextCard);
+el("skipBtn2").addEventListener("click", () => { session.push(current); nextCard(); });
+
+el("startBtn").addEventListener("click", buildSession);
+el("resetProgressBtn").addEventListener("click", () => { localStorage.removeItem(STORAGE_KEY); loadProgress(); vocab.forEach(ensureItemProgress); alert("Progress reset."); });
+el("againBtn").addEventListener("click", buildSession);
+
+(async function init() {
+  try { await loadCSV(); }
+  catch (e) { alert(e.message); }
+})();
+</script>
+</body>
+</html>
